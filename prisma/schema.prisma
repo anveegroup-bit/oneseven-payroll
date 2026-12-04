@@ -1,0 +1,557 @@
+// oneSEVEN platform schema.
+// Every tenant-owned row carries organizationId; queries must always filter by it
+// (see src/lib/auth.ts -> requireSession()).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── Core ─────────────────────────────
+
+enum Role {
+  OWNER
+  ADMIN
+  MANAGER
+  AGENT
+  VIEWER
+  EMPLOYEE // sees only My Pay
+}
+
+model Organization {
+  id            String         @id @default(cuid())
+  name          String
+  city          String?
+  gstin         String?
+  createdAt     DateTime       @default(now())
+  memberships   Membership[]
+  subscriptions Subscription[]
+  auditLogs     AuditLog[]
+  invites       Invite[]
+
+  // Payroll
+  payrollSettings PayrollSettings?
+  employees       Employee[]
+  payrollRuns     PayrollRun[]
+  approvals       ApprovalRequest[]
+  advances        Advance[]
+  filings         ComplianceFiling[]
+  fundingEntries  FundingEntry[]
+  leaveRequests   LeaveRequest[]
+  reimbursements  Reimbursement[]
+}
+
+model User {
+  id           String       @id @default(cuid())
+  name         String
+  email        String       @unique
+  phone        String?
+  passwordHash String
+  createdAt    DateTime     @default(now())
+  memberships  Membership[]
+  sessions     Session[]
+
+  resets        PasswordReset[]
+  loginCodes    LoginCode[]
+}
+
+model Membership {
+  id             String       @id @default(cuid())
+  userId         String
+  organizationId String
+  role           Role         @default(AGENT)
+  createdAt      DateTime     @default(now())
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+}
+
+model Session {
+  id             String   @id // sha256 of the cookie token
+  userId         String
+  organizationId String
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+enum Plan {
+  STARTER
+  PROFESSIONAL
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  CANCELLED
+}
+
+model Subscription {
+  id             String             @id @default(cuid())
+  organizationId String
+  appKey         String // e.g. "capital", "my-school" (see src/lib/apps.ts)
+  plan           Plan               @default(STARTER)
+  status         SubscriptionStatus @default(TRIAL)
+  startedAt      DateTime           @default(now())
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, appKey])
+}
+
+model AuditLog {
+  id             String       @id @default(cuid())
+  organizationId String
+  userId         String?
+  action         String // e.g. "lead.create", "lead.stage"
+  entity         String
+  entityId       String?
+  detail         Json?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+}
+
+// ─────────────────────── Email-based auth ───────────────────────
+
+model Invite {
+  id             String       @id @default(cuid())
+  organizationId String
+  email          String
+  name           String?
+  role           Role         @default(AGENT)
+  tokenHash      String       @unique
+  invitedById    String?
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, email])
+}
+
+model PasswordReset {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model LoginCode {
+  id        String    @id @default(cuid())
+  userId    String
+  codeHash  String
+  attempts  Int       @default(0)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+/// Every email the platform sends. Doubles as the dev outbox when no SMTP server is configured.
+model OutboundEmail {
+  id        String   @id @default(cuid())
+  to        String
+  subject   String
+  text      String
+  status    String // sent | logged | failed
+  error     String?
+  createdAt DateTime @default(now())
+
+  @@index([to, createdAt])
+}
+
+// ─────────────────────────── Payroll ───────────────────────────
+// Money is Decimal(14,2) rupees. Salary maths is done in whole rupees in src/lib/payroll.ts.
+// Months are "YYYY-MM" strings (e.g. "2026-11").
+
+enum TaxRegime {
+  NEW
+  OLD
+}
+
+enum EmployeeStatus {
+  ACTIVE
+  EXITED
+}
+
+/// Company registrations and payroll preferences (Company setup screen).
+model PayrollSettings {
+  organizationId String       @id
+  legalName      String
+  pan            String?
+  tan            String?
+  gstin          String?
+  pfCode         String? // PF establishment code
+  esiCode        String? // empty = ESI not applicable
+  ptState        String       @default("MH") // MH | KA | NONE
+  payDay         Int          @default(0) // 0 = last working day, else day of month
+  makerChecker   Boolean      @default(true) // a different person must approve what someone else prepared
+  kycVerified    Boolean      @default(false)
+  bankName       String? // payroll (funding) account
+  bankAccount    String?
+  bankIfsc       String?
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+/// Payroll account ledger: money added (NEFT) and money paid out. Balance = sum(amount).
+model FundingEntry {
+  id             String       @id @default(cuid())
+  organizationId String
+  amount         Decimal      @db.Decimal(14, 2) // + added, - paid out
+  kind           String // ADD | SALARIES | STATUTORY | ONE_TIME | ADVANCE
+  reference      String?
+  note           String?
+  createdById    String?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+}
+
+model Employee {
+  id             String         @id @default(cuid())
+  organizationId String
+  code           String // EMP001
+  name           String
+  email          String?
+  phone          String? // 10-digit mobile
+  gender         String? // F | M | X (Maharashtra PT has a different slab for women)
+  designation    String?
+  department     String
+  location       String
+  joinedOn       DateTime
+  exitOn         DateTime?
+  status         EmployeeStatus @default(ACTIVE)
+  annualCtc      Decimal        @db.Decimal(14, 2) // current CTC; history in CtcRevision
+  pan            String?
+  panVerified    Boolean        @default(false)
+  uan            String?
+  bankName       String?
+  bankAccount    String?
+  bankIfsc       String?
+  bankVerified   Boolean        @default(false)
+  taxRegime      TaxRegime      @default(NEW)
+  rentPaidMonthly Decimal       @default(0) @db.Decimal(14, 2) // for HRA exemption (old regime)
+  metroCity      Boolean        @default(false)
+  invitedAt      DateTime?
+  userId         String?
+  createdAt      DateTime       @default(now())
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  revisions      CtcRevision[]
+  attendance     AttendanceMonth[]
+  leaves         LeaveRequest[]
+  claims         Reimbursement[]
+  declarations   TaxDeclaration[]
+  lines          PayrollLine[]
+  advances       Advance[]
+  approvals      ApprovalRequest[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId, status])
+  @@index([userId])
+}
+
+/// Annual CTC effective from a month. The payroll for a month uses the latest revision on or before it.
+model CtcRevision {
+  id         String   @id @default(cuid())
+  employeeId String
+  annualCtc  Decimal  @db.Decimal(14, 2)
+  fromMonth  String // "YYYY-MM"
+  createdAt  DateTime @default(now())
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, fromMonth])
+}
+
+/// One employee's attendance summary for a month (synced from biometric/app or entered by HR).
+model AttendanceMonth {
+  id         String   @id @default(cuid())
+  employeeId String
+  month      String
+  present    Decimal  @default(0) @db.Decimal(5, 1)
+  paidLeave  Decimal  @default(0) @db.Decimal(5, 1)
+  holidays   Decimal  @default(0) @db.Decimal(5, 1)
+  weekOffs   Decimal  @default(0) @db.Decimal(5, 1)
+  lop        Decimal  @default(0) @db.Decimal(5, 1) // loss of pay days
+  source     String   @default("HR") // HR | CSV | BIOMETRIC | APP
+  updatedAt  DateTime @updatedAt
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, month])
+}
+
+enum LeaveKind {
+  LEAVE
+  REGULARISATION
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model LeaveRequest {
+  id             String        @id @default(cuid())
+  organizationId String
+  employeeId     String
+  kind           LeaveKind     @default(LEAVE)
+  fromDate       DateTime
+  toDate         DateTime
+  days           Decimal       @db.Decimal(5, 1)
+  reason         String?
+  status         RequestStatus @default(PENDING)
+  decidedById    String?
+  decidedAt      DateTime?
+  createdAt      DateTime      @default(now())
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employee       Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status])
+}
+
+enum ClaimStatus {
+  SUBMITTED
+  BILL_MISSING
+  APPROVED // paid with the payroll of payMonth
+  REJECTED
+  PAID
+}
+
+model Reimbursement {
+  id             String       @id @default(cuid())
+  organizationId String
+  employeeId     String
+  title          String
+  amount         Decimal      @db.Decimal(14, 2)
+  spentOn        DateTime
+  status         ClaimStatus  @default(SUBMITTED)
+  payMonth       String? // set on approval
+  bill           Bytes?
+  billName       String?
+  billType       String?
+  note           String?
+  decidedById    String?
+  decidedAt      DateTime?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employee       Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status])
+}
+
+enum ProofStatus {
+  NOT_REQUIRED
+  DUE
+  SUBMITTED
+  VERIFIED
+}
+
+/// Investment declaration for a financial year ("2026-27"). Amounts are annual.
+model TaxDeclaration {
+  id           String      @id @default(cuid())
+  employeeId   String
+  fy           String
+  regime       TaxRegime
+  sec80c       Decimal     @default(0) @db.Decimal(14, 2) // excluding employee PF, which is added automatically
+  sec80d       Decimal     @default(0) @db.Decimal(14, 2)
+  homeLoanInterest Decimal @default(0) @db.Decimal(14, 2) // section 24(b)
+  otherDeductions Decimal  @default(0) @db.Decimal(14, 2) // 80E, 80G, 80CCD(1B)…
+  rentPaidAnnual Decimal   @default(0) @db.Decimal(14, 2)
+  proofStatus  ProofStatus @default(NOT_REQUIRED)
+  proof        Bytes?
+  proofName    String?
+  proofType    String?
+  submittedAt  DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  employee     Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, fy])
+}
+
+enum ApprovalKind {
+  SALARY_REVISION
+  BANK_CHANGE
+}
+
+enum ApprovalStatus {
+  IN_REVIEW
+  APPROVED
+  REJECTED
+}
+
+/// Maker-checker workflow: 1 edited by HR, 2 reviewed by Finance, 3 approved by a Director, 4 applied to payroll.
+model ApprovalRequest {
+  id             String         @id @default(cuid())
+  organizationId String
+  kind           ApprovalKind
+  employeeId     String
+  payload        Json // SALARY_REVISION {from, to, fromMonth} · BANK_CHANGE {bankName, bankAccount, bankIfsc}
+  note           String?
+  status         ApprovalStatus @default(IN_REVIEW)
+  createdById    String
+  reviewedById   String?
+  reviewedAt     DateTime?
+  approvedById   String?
+  approvedAt     DateTime?
+  appliedAt      DateTime?
+  rejectedById   String?
+  rejectReason   String?
+  createdAt      DateTime       @default(now())
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employee       Employee       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status])
+}
+
+enum RunStatus {
+  DRAFT
+  FINALIZED // money committed; transfers sent to bank
+  PAID // every transfer credited
+}
+
+model PayrollRun {
+  id             String        @id @default(cuid())
+  organizationId String
+  month          String
+  status         RunStatus     @default(DRAFT)
+  preparedById   String?
+  finalizedById  String?
+  finalizedAt    DateTime?
+  paidAt         DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  lines          PayrollLine[]
+
+  @@unique([organizationId, month])
+}
+
+enum TransferStatus {
+  PENDING
+  SENT // in the bank upload file / sent to payouts provider
+  CREDITED
+  FAILED
+}
+
+model PayrollLine {
+  id           String         @id @default(cuid())
+  runId        String
+  employeeId   String
+  daysInMonth  Int
+  payableDays  Decimal        @db.Decimal(5, 1)
+  basic        Decimal        @db.Decimal(14, 2)
+  hra          Decimal        @db.Decimal(14, 2)
+  special      Decimal        @db.Decimal(14, 2)
+  gross        Decimal        @db.Decimal(14, 2) // after loss of pay
+  addition     Decimal        @default(0) @db.Decimal(14, 2) // bonus, arrears, one-time pay
+  additionNote String?
+  reimb        Decimal        @default(0) @db.Decimal(14, 2)
+  pfEmployee   Decimal        @default(0) @db.Decimal(14, 2)
+  pfEmployer   Decimal        @default(0) @db.Decimal(14, 2)
+  esiEmployee  Decimal        @default(0) @db.Decimal(14, 2)
+  esiEmployer  Decimal        @default(0) @db.Decimal(14, 2)
+  pt           Decimal        @default(0) @db.Decimal(14, 2)
+  tds          Decimal        @default(0) @db.Decimal(14, 2)
+  recovery     Decimal        @default(0) @db.Decimal(14, 2) // advances and loan EMIs
+  net          Decimal        @db.Decimal(14, 2)
+  bankName     String?
+  bankAccount  String?
+  bankIfsc     String?
+  transfer     TransferStatus @default(PENDING)
+  utr          String?
+  creditedAt   DateTime?
+  run          PayrollRun     @relation(fields: [runId], references: [id], onDelete: Cascade)
+  employee     Employee       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, employeeId])
+}
+
+enum AdvanceKind {
+  ONE_TIME // bonus / one-time payment
+  ADVANCE // salary advance, recovered from salary
+  LOAN // employee loan, EMI from salary
+}
+
+enum AdvanceStatus {
+  REQUESTED
+  ACTIVE // paid out, being recovered
+  CLOSED // fully recovered / paid
+  REJECTED
+}
+
+model Advance {
+  id             String        @id @default(cuid())
+  organizationId String
+  employeeId     String
+  kind           AdvanceKind
+  title          String
+  amount         Decimal       @db.Decimal(14, 2)
+  instalments    Int           @default(1)
+  emi            Decimal       @default(0) @db.Decimal(14, 2)
+  interestRate   Decimal       @default(0) @db.Decimal(5, 2)
+  recovered      Decimal       @default(0) @db.Decimal(14, 2)
+  startMonth     String? // first recovery month
+  status         AdvanceStatus @default(REQUESTED)
+  viaApp         Boolean       @default(false)
+  reference      String? // bank UTR of the payout
+  requestedById  String?
+  approvedById   String?
+  paidAt         DateTime?
+  createdAt      DateTime      @default(now())
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employee       Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status])
+}
+
+enum FilingKind {
+  PF_ECR
+  ESI
+  PT
+  TDS_CHALLAN
+  FORM_24Q
+}
+
+enum FilingStatus {
+  DUE
+  PAID // challan paid
+  FILED // return filed
+  SCHEDULED
+  NOT_APPLICABLE
+}
+
+/// Statutory payments and returns created when a payroll is finalized.
+model ComplianceFiling {
+  id             String       @id @default(cuid())
+  organizationId String
+  period         String // month "2026-11", or quarter "2026-27 Q3" for Form 24Q
+  kind           FilingKind
+  amount         Decimal      @default(0) @db.Decimal(14, 2)
+  dueOn          DateTime
+  status         FilingStatus @default(DUE)
+  reference      String? // TRRN / CIN / acknowledgement no.
+  doneOn         DateTime?
+  doneById       String?
+  demo           Boolean      @default(false)
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, period, kind])
+  @@index([organizationId, dueOn])
+}
